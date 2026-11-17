@@ -838,6 +838,7 @@ contains
     integer, allocatable :: xraw(:), yraw(:)
     real*8,  allocatable :: xr(:), yr(:)
     integer, allocatable :: lst(:), dqf(:), pqi(:)
+    integer, allocatable :: buf2d(:,:)
     real,    allocatable :: lstk(:)
     real                 :: xsc, xof, ysc, yof, lsc, lof
     real*8               :: hpp, req, rpol, lon0, tgoes
@@ -891,17 +892,26 @@ contains
     call LIS_verify(nf90_get_var(nid, varid, tgoes), 'GOES LST: get t')
     tmid = tgoes + 43200.0d0
 
-    allocate(lst(nx*ny), dqf(nx*ny), pqi(nx*ny), lstk(nx*ny))
+    ! LST, DQF and PQI are (y,x) in the file, i.e. (nx,ny) in Fortran; they
+    ! are read as 2D and flattened (pixel index p = i + (j-1)*nx)
+    allocate(lst(nx*ny), dqf(nx*ny), pqi(nx*ny), lstk(nx*ny), buf2d(nx,ny))
     call LIS_verify(nf90_inq_varid(nid, "LST", varid), 'GOES LST: LST')
-    call LIS_verify(nf90_get_var(nid, varid, lst, count=(/nx*ny/)), 'GOES LST: get LST')
+    ios = nf90_get_var(nid, varid, buf2d)
+    call LIS_verify(ios, 'GOES LST: get LST: '//trim(nf90_strerror(ios))//' in '//trim(fname))
+    lst = reshape(buf2d, (/nx*ny/))
     ios = nf90_get_att(nid, varid, "scale_factor", lsc)
     if (ios.ne.NF90_NOERR) lsc = 0.0025
     ios = nf90_get_att(nid, varid, "add_offset", lof)
     if (ios.ne.NF90_NOERR) lof = 190.0
     call LIS_verify(nf90_inq_varid(nid, "DQF", varid), 'GOES LST: DQF')
-    call LIS_verify(nf90_get_var(nid, varid, dqf, count=(/nx*ny/)), 'GOES LST: get DQF')
+    ios = nf90_get_var(nid, varid, buf2d)
+    call LIS_verify(ios, 'GOES LST: get DQF: '//trim(nf90_strerror(ios))//' in '//trim(fname))
+    dqf = reshape(buf2d, (/nx*ny/))
     call LIS_verify(nf90_inq_varid(nid, "PQI", varid), 'GOES LST: PQI')
-    call LIS_verify(nf90_get_var(nid, varid, pqi, count=(/nx*ny/)), 'GOES LST: get PQI')
+    ios = nf90_get_var(nid, varid, buf2d)
+    call LIS_verify(ios, 'GOES LST: get PQI: '//trim(nf90_strerror(ios))//' in '//trim(fname))
+    pqi = reshape(buf2d, (/nx*ny/))
+    deallocate(buf2d)
     ios = nf90_close(nid)
 
     call goes_setup_geometry(n, k, s, isat, nx, ny, xr, yr, lon0, &
