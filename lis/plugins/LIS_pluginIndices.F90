@@ -297,6 +297,10 @@ module LIS_pluginIndices
         "CGLS LAI with soil moisture update"
    character*50, public,  parameter :: LIS_CustomLAIobsId      = &
         "Custom LAI"
+   character*50, public,  parameter :: LIS_GOESLSTobsId        = &
+        "GOES LST"
+   character*50, public,  parameter :: LIS_GOESdLSTobsId       = &
+        "GOES dLST"
    character*50, public,  parameter :: LIS_CustomLAIsmobsId      = &
         "Custom LAI with soil moisture update"
    character*50, public,  parameter :: LIS_CustomVODobsId      = &

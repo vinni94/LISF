@@ -282,6 +282,10 @@ subroutine LIS_DAobs_plugin
     use CustomLAI_Mod,       only :&
          CustomLAI_setup, read_CustomLAI, write_CustomLAI
 #endif
+#if ( defined DA_OBS_GOES_LST )
+    use GOESLST_Mod,         only :&
+         GOESLST_setup, read_GOESLST, write_GOESLSTobs
+#endif
 #if ( defined DA_OBS_CUSTOM_VOD )
     use CustomVOD_Mod,       only :&
          CustomVOD_setup, read_CustomVOD, write_CustomVOD
@@ -965,6 +969,25 @@ subroutine LIS_DAobs_plugin
         read_CustomLAI)
    call registerwritedaobs(trim(LIS_CustomLAIobsId)//char(0),&
         write_CustomLAI)
+#endif
+
+#if ( defined DA_OBS_GOES_LST )
+! GOES ABI LST: absolute LST and morning LST rise (Delta LST)
+   call registerdaobsclass(trim(LIS_GOESLSTobsId),"LSM")
+   call registerdaobssetup(trim(LIS_GOESLSTobsId)//char(0),&
+        GOESLST_setup)
+   call registerreaddaobs(trim(LIS_GOESLSTobsId)//char(0),&
+        read_GOESLST)
+   call registerwritedaobs(trim(LIS_GOESLSTobsId)//char(0),&
+        write_GOESLSTobs)
+
+   call registerdaobsclass(trim(LIS_GOESdLSTobsId),"LSM")
+   call registerdaobssetup(trim(LIS_GOESdLSTobsId)//char(0),&
+        GOESLST_setup)
+   call registerreaddaobs(trim(LIS_GOESdLSTobsId)//char(0),&
+        read_GOESLST)
+   call registerwritedaobs(trim(LIS_GOESdLSTobsId)//char(0),&
+        write_GOESLSTobs)
 #endif
 
 #if ( defined DA_OBS_CUSTOM_LAI_SM )

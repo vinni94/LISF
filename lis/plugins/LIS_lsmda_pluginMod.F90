@@ -208,6 +208,7 @@ subroutine LIS_lsmda_plugin
    use noahmp401_daveg_Mod
    use noahmp401_dalaisoilm_Mod
    use noahmp401_LAI_DAlogMod, only : noahmp401_LAI_DAlog
+   use noahmp401_daLST_Mod
 #endif
 
 
@@ -523,6 +524,17 @@ subroutine LIS_lsmda_plugin
    ! VOD
    external NoahMP401_getVODpred
    external noahmp401_qc_VODobs
+
+   ! LST / morning LST rise (GOES)
+   external noahmp401_getLSTvars
+   external noahmp401_setLSTvars
+   external noahmp401_qcLST
+   external noahmp401_updateLSTvars
+   external noahmp401_scale_LST
+   external noahmp401_descale_LST
+   external noahmp401_getLSTpred
+   external noahmp401_qc_LSTobs
+   external noahmp401_diagnose_LST
 
 #if ( defined DA_OBS_SNODEP )
 ! NoahMP-4.0.1 SNODEP
@@ -3107,6 +3119,9 @@ subroutine LIS_lsmda_plugin
         trim(LIS_CGLSlaismobsId)//char(0),noahmp401_descale_laisoilm)
 
    call register_noahmp401_laida(LIS_CustomLAIobsId)
+   ! GOES LST (temperature update) and GOES dLST (soil moisture update)
+   call register_noahmp401_lstda(LIS_GOESLSTobsId)
+   call register_noahmp401_dlstda(LIS_GOESdLSTobsId)
    call register_noahmp401_laismda(LIS_CustomLAIsmobsId)
    call register_noahmp401_vodda(LIS_CustomVODobsId)
    call register_noahmp401_vodda_only_lai(LIS_CustomVODonlyLAIobsId)
@@ -4397,6 +4412,60 @@ contains
        call registerlsmdaqcobsstate(trim(LIS_noahmp401Id)//"+"//&
             trim(obsId)//char(0),noahmp401_qc_LAIobs)
     end subroutine register_noahmp401_laida
+
+    subroutine register_noahmp401_lstda(obsId)
+        implicit none
+        character*50, intent(in) :: obsId
+
+       call registerlsmdainit(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_daLST_init)
+       call registerlsmdagetstatevar(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_getLSTvars)
+       call registerlsmdasetstatevar(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_setLSTvars)
+       call registerlsmdaupdatestate(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_updateLSTvars)
+       call registerlsmdaqcstate(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_qcLST)
+       call registerlsmdascalestatevar(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_scale_LST)
+       call registerlsmdadescalestatevar(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_descale_LST)
+       call registerlsmdagetobspred(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_getLSTpred)
+       call registerlsmdaqcobsstate(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_qc_LSTobs)
+       call registerlsmdadiagnosevars(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_diagnose_LST)
+    end subroutine register_noahmp401_lstda
+
+    subroutine register_noahmp401_dlstda(obsId)
+        implicit none
+        character*50, intent(in) :: obsId
+
+       ! soil moisture state vector, reusing the da_soilm routines
+       call registerlsmdainit(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_dadLST_init)
+       call registerlsmdagetstatevar(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),NoahMP401_getsoilm)
+       call registerlsmdasetstatevar(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),NoahMP401_setsoilm)
+       call registerlsmdaupdatestate(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),NoahMP401_updatesoilm)
+       call registerlsmdaqcstate(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),NoahMP401_qcsoilm)
+       call registerlsmdascalestatevar(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),NoahMP401_scale_soilm)
+       call registerlsmdadescalestatevar(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),NoahMP401_descale_soilm)
+       ! morning LST rise observation operator
+       call registerlsmdagetobspred(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_getLSTpred)
+       call registerlsmdaqcobsstate(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_qc_LSTobs)
+       call registerlsmdadiagnosevars(trim(LIS_noahmp401Id)//"+"//&
+            trim(obsId)//char(0),noahmp401_diagnose_LST)
+    end subroutine register_noahmp401_dlstda
 
     subroutine register_noahmp401_laismda(obsId)
         implicit none
