@@ -118,6 +118,10 @@ module GOESLST_Mod
      integer, allocatable :: cell_npix(:)      ! average mode, (ncell)
      integer, allocatable :: cell2pix(:)       ! nearest mode, (ncell)
      real,    allocatable :: cell_vza(:)       ! nearest mode, (ncell)
+     ! pixel window (i0:i1, j0:j1) containing all pixels this processor
+     ! needs; usable = .false. if the satellite contributes nothing here
+     integer              :: i0 = 1, i1 = 0, j0 = 1, j1 = 0
+     logical              :: usable = .false.
   end type goes_geom
 
   type GOESLST_dec
@@ -806,9 +810,45 @@ contains
           enddo
        enddo
     endif
+    ! pixel window needed by this processor (pixels within the view
+    ! zenith limit that map to a local cell)
+    g%i0 = nx + 1; g%i1 = 0; g%j0 = ny + 1; g%j1 = 0
+    if (s%regrid.eq.REGRID_AVERAGE) then
+       do p = 1, nx*ny
+          if (g%pix2cell(p).le.0) cycle
+          if (g%pix_vza(p).gt.s%max_vza) cycle
+          i = mod(p-1, nx) + 1
+          j = (p-1) / nx + 1
+          g%i0 = min(g%i0, i); g%i1 = max(g%i1, i)
+          g%j0 = min(g%j0, j); g%j1 = max(g%j1, j)
+       enddo
+    else
+       do idx = 1, s%ncell
+          p = g%cell2pix(idx)
+          if (p.le.0) cycle
+          if (g%cell_vza(idx).gt.s%max_vza) cycle
+          i = mod(p-1, nx) + 1
+          j = (p-1) / nx + 1
+          g%i0 = min(g%i0, i); g%i1 = max(g%i1, i)
+          g%j0 = min(g%j0, j); g%j1 = max(g%j1, j)
+       enddo
+    endif
+    g%usable = g%i1.ge.g%i0 .and. g%j1.ge.g%j0
+    if (.not.g%usable) then
+       g%i0 = 1; g%i1 = 0; g%j0 = 1; g%j1 = 0
+    endif
+
     g%valid = .true.
     write(LIS_logunit,*) '[INFO] '//trim(s%prefix)//': geometry for satellite ', isat, &
          ' (lon0 ', lon0, ', ', nx, 'x', ny, '): ', nmapped, ' mapped pixels/cells'
+    if (g%usable) then
+       write(LIS_logunit,*) '[INFO] '//trim(s%prefix)//': satellite ', isat, &
+            ' pixel window x ', g%i0, '-', g%i1, ' y ', g%j0, '-', g%j1
+    else
+       write(LIS_logunit,*) '[INFO] '//trim(s%prefix)//': satellite ', isat, &
+            ' has no usable pixels for this processor (view zenith limit or ', &
+            'no overlap); its pixel data will not be read here'
+    endif
     end associate
   end subroutine goes_setup_geometry
 
@@ -835,6 +875,7 @@ contains
     logical, intent(out)             :: ok
 
     integer              :: nid, ios, dimid, varid, nx, ny, i, p, idx
+    integer              :: ni, nj, nw, ii, jj, w
     integer, allocatable :: xraw(:), yraw(:)
     real*8,  allocatable :: xr(:), yr(:)
     integer, allocatable :: lst(:), dqf(:), pqi(:)
@@ -894,28 +935,47 @@ contains
     call LIS_verify(nf90_get_var(nid, varid, tgoes), 'GOES LST: get t')
     tmid = tgoes + 43200.0d0
 
-    ! LST, DQF and PQI are (y,x) in the file, i.e. (nx,ny) in Fortran; they
-    ! are read as 2D and flattened (pixel index p = i + (j-1)*nx)
-    allocate(lst(nx*ny), dqf(nx*ny), pqi(nx*ny), lstk(nx*ny), buf2d(nx,ny))
+    ! geometry first: it defines the pixel window this processor needs
+    call goes_setup_geometry(n, k, s, isat, nx, ny, xr, yr, lon0, &
+         hpp + req, req, rpol)
+
+    associate(g => s%geom(isat))
+
+    if (.not.g%usable) then
+       ! nothing to read for this processor (the scan time is still known,
+       ! so the timing of the aggregation is not affected)
+       ios = nf90_close(nid)
+       deallocate(xraw, yraw, xr, yr)
+       ok = .true.
+       return
+    endif
+
+    ! LST, DQF and PQI are (y,x) in the file, i.e. (nx,ny) in Fortran. Only
+    ! the window (i0:i1, j0:j1) is read; window index w = ii + (jj-1)*ni
+    ! corresponds to the full-disk pixel p = (i0+ii-1) + (j0+jj-2)*nx.
+    ni = g%i1 - g%i0 + 1
+    nj = g%j1 - g%j0 + 1
+    nw = ni * nj
+    allocate(lst(nw), dqf(nw), pqi(nw), lstk(nw), buf2d(ni,nj))
     call LIS_verify(nf90_inq_varid(nid, "LST", varid), 'GOES LST: LST')
-    ios = nf90_get_var(nid, varid, buf2d)
+    ios = nf90_get_var(nid, varid, buf2d, start=(/g%i0,g%j0/), count=(/ni,nj/))
     call LIS_verify(ios, 'GOES LST: get LST: '//trim(nf90_strerror(ios))//' in '//trim(fname))
-    lst = reshape(buf2d, (/nx*ny/))
+    lst = reshape(buf2d, (/nw/))
     ios = nf90_get_att(nid, varid, "scale_factor", lsc)
     if (ios.ne.NF90_NOERR) lsc = 0.0025
     ios = nf90_get_att(nid, varid, "add_offset", lof)
     if (ios.ne.NF90_NOERR) lof = 190.0
     call LIS_verify(nf90_inq_varid(nid, "DQF", varid), 'GOES LST: DQF')
-    ios = nf90_get_var(nid, varid, buf2d)
+    ios = nf90_get_var(nid, varid, buf2d, start=(/g%i0,g%j0/), count=(/ni,nj/))
     call LIS_verify(ios, 'GOES LST: get DQF: '//trim(nf90_strerror(ios))//' in '//trim(fname))
-    dqf = reshape(buf2d, (/nx*ny/))
+    dqf = reshape(buf2d, (/nw/))
     ! PQI only exists in algorithm v02 files (from 2021 day 232 on);
     ! algorithm v01 files carry a bit-packed DQF instead
     has_pqi = nf90_inq_varid(nid, "PQI", varid).eq.NF90_NOERR
     if (has_pqi) then
-       ios = nf90_get_var(nid, varid, buf2d)
+       ios = nf90_get_var(nid, varid, buf2d, start=(/g%i0,g%j0/), count=(/ni,nj/))
        call LIS_verify(ios, 'GOES LST: get PQI: '//trim(nf90_strerror(ios))//' in '//trim(fname))
-       pqi = reshape(buf2d, (/nx*ny/))
+       pqi = reshape(buf2d, (/nw/))
     else
        pqi = 0
        if (.not.warned_v01) then
@@ -928,54 +988,45 @@ contains
     deallocate(buf2d)
     ios = nf90_close(nid)
 
-    call goes_setup_geometry(n, k, s, isat, nx, ny, xr, yr, lon0, &
-         hpp + req, req, rpol)
-
     !------------------------------------------------------------------
     ! pixel QC. ushort values may come back negative if read as signed.
     !------------------------------------------------------------------
     nvalid = 0
-    do p = 1, nx*ny
-       lstk(p) = LIS_rc%udef
-       if (lst(p).lt.0)  lst(p) = lst(p) + 65536
-       if (dqf(p).lt.0)  dqf(p) = dqf(p) + 65536
-       if (pqi(p).lt.0)  pqi(p) = pqi(p) + 65536
-       if (lst(p).eq.65535 .or. lst(p).lt.9200 .or. lst(p).gt.61200) cycle
-       if (dqf(p).eq.65535) cycle
+    do w = 1, nw
+       lstk(w) = LIS_rc%udef
+       if (lst(w).lt.0)  lst(w) = lst(w) + 65536
+       if (dqf(w).lt.0)  dqf(w) = dqf(w) + 65536
+       if (pqi(w).lt.0)  pqi(w) = pqi(w) + 65536
+       if (lst(w).eq.65535 .or. lst(w).lt.9200 .or. lst(w).gt.61200) cycle
+       if (dqf(w).eq.65535) cycle
        if (.not.has_pqi) then
           ! algorithm v01 DQF bits: 2 invalid input, 4 cloudy,
           ! 8 degraded (local zenith angle threshold exceeded),
           ! 16 water surface, 32 LST out of range; 0 = good retrieval.
-          if (iand(dqf(p), 2+4+16+32).ne.0) cycle
+          if (iand(dqf(w), 2+4+16+32).ne.0) cycle
           ! degraded large-view-angle retrievals only if maximum DQF >= 1
-          if (iand(dqf(p), 8).ne.0 .and. s%max_dqf.lt.1) cycle
-          lstk(p) = real(lst(p)) * lsc + lof
-          if (lstk(p).lt.230.0 .or. lstk(p).gt.345.0) then
-             lstk(p) = LIS_rc%udef
-             cycle
-          endif
-          nvalid = nvalid + 1
-          cycle
+          if (iand(dqf(w), 8).ne.0 .and. s%max_dqf.lt.1) cycle
+       else
+          ! algorithm v02: DQF 0 high, 1 medium, 2 low quality, 3 no retrieval
+          if (dqf(w).gt.s%max_dqf) cycle
+          if (pqi(w).eq.65535) cycle
+          ! cloud condition (bits 3-4): 0 clear, 4 probably clear, 8/12 cloudy
+          cloud = iand(pqi(w), 12)
+          if (cloud.eq.8 .or. cloud.eq.12) cycle
+          if (cloud.eq.4 .and. s%accept_prob_clear.eq.0) cycle
+          ! input data bad/missing, AOD out of range or missing
+          if (iand(pqi(w), 16).ne.0) cycle
+          if (iand(pqi(w), 32).ne.0) cycle
+          ! surface type (bits 7-8): 0 land, 64 snow/ice, 128 inland water, 192 coastal
+          surf = iand(pqi(w), 192)
+          if (surf.eq.128 .or. surf.eq.192) cycle
+          if (surf.eq.64 .and. s%exclude_snow.eq.1) cycle
+          ! large view angle flag
+          if (iand(pqi(w), 2048).ne.0) cycle
        endif
-       ! algorithm v02: DQF 0 high, 1 medium, 2 low quality, 3 no retrieval
-       if (dqf(p).gt.s%max_dqf) cycle
-       if (pqi(p).eq.65535) cycle
-       ! cloud condition (bits 3-4): 0 clear, 4 probably clear, 8/12 cloudy
-       cloud = iand(pqi(p), 12)
-       if (cloud.eq.8 .or. cloud.eq.12) cycle
-       if (cloud.eq.4 .and. s%accept_prob_clear.eq.0) cycle
-       ! input data bad/missing, AOD out of range or missing
-       if (iand(pqi(p), 16).ne.0) cycle
-       if (iand(pqi(p), 32).ne.0) cycle
-       ! surface type (bits 7-8): 0 land, 64 snow/ice, 128 inland water, 192 coastal
-       surf = iand(pqi(p), 192)
-       if (surf.eq.128 .or. surf.eq.192) cycle
-       if (surf.eq.64 .and. s%exclude_snow.eq.1) cycle
-       ! large view angle flag
-       if (iand(pqi(p), 2048).ne.0) cycle
-       lstk(p) = real(lst(p)) * lsc + lof
-       if (lstk(p).lt.230.0 .or. lstk(p).gt.345.0) then
-          lstk(p) = LIS_rc%udef
+       lstk(w) = real(lst(w)) * lsc + lof
+       if (lstk(w).lt.230.0 .or. lstk(w).gt.345.0) then
+          lstk(w) = LIS_rc%udef
           cycle
        endif
        nvalid = nvalid + 1
@@ -985,20 +1036,23 @@ contains
     ! map to the LIS observation grid
     !------------------------------------------------------------------
     ncellv = 0
-    associate(g => s%geom(isat))
     if (s%regrid.eq.REGRID_AVERAGE) then
        allocate(csum(s%ncell), cvza(s%ncell), ccnt(s%ncell))
        csum = 0.0
        cvza = 0.0
        ccnt = 0
-       do p = 1, nx*ny
-          if (lstk(p).eq.LIS_rc%udef) cycle
-          idx = g%pix2cell(p)
-          if (idx.le.0) cycle
-          if (g%pix_vza(p).gt.s%max_vza) cycle
-          csum(idx) = csum(idx) + lstk(p)
-          cvza(idx) = cvza(idx) + g%pix_vza(p)
-          ccnt(idx) = ccnt(idx) + 1
+       do jj = 1, nj
+          do ii = 1, ni
+             w = ii + (jj-1)*ni
+             if (lstk(w).eq.LIS_rc%udef) cycle
+             p = (g%i0 + ii - 1) + (g%j0 + jj - 2) * nx
+             idx = g%pix2cell(p)
+             if (idx.le.0) cycle
+             if (g%pix_vza(p).gt.s%max_vza) cycle
+             csum(idx) = csum(idx) + lstk(w)
+             cvza(idx) = cvza(idx) + g%pix_vza(p)
+             ccnt(idx) = ccnt(idx) + 1
+          enddo
        enddo
        do idx = 1, s%ncell
           if (ccnt(idx).gt.0) then
@@ -1014,10 +1068,13 @@ contains
        do idx = 1, s%ncell
           p = g%cell2pix(idx)
           if (p.le.0) cycle
-          if (lstk(p).eq.LIS_rc%udef) cycle
           vza = g%cell_vza(idx)
           if (vza.gt.s%max_vza) cycle
-          cellval(idx) = lstk(p)
+          ii = mod(p-1, nx) + 1 - g%i0 + 1
+          jj = (p-1) / nx + 1 - g%j0 + 1
+          w = ii + (jj-1)*ni
+          if (lstk(w).eq.LIS_rc%udef) cycle
+          cellval(idx) = lstk(w)
           cellvza(idx) = vza
           ncellv = ncellv + 1
        enddo
