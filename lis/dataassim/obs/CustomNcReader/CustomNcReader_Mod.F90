@@ -145,6 +145,9 @@ module CustomNcReader_Mod
         real*8                 :: spatialres
         real*8                 :: dlat, dlon
         real*8                 :: latmax, latmin, lonmax, lonmin
+        ! .true. if the LIS obs grid is at least as fine as the native grid
+        ! (bilinear interpolation), .false. for upscaling by averaging
+        logical                :: use_interp
         real,    allocatable   :: rlat(:)
         real,    allocatable   :: rlon(:)
         integer, allocatable   :: n11(:)
@@ -248,6 +251,7 @@ contains
         integer                :: ngrid
         integer                :: timeidx
         character*100          :: varname
+        real*8                 :: res
 
         ! varname is the same for all nests
         varname = reader_struc(1)%varname
@@ -310,10 +314,20 @@ contains
         enddo
 
         do n=1,LIS_rc%nnest
+            ! Default bounds: global grid for latlon LIS domains. For
+            ! projected LIS domains (lambert, mercator, polar), default to a
+            ! box around the LIS domain (padded by 5 native cells) snapped to
+            ! the native grid, which starts at -180+res/2, -90+res/2.
+            res = reader_struc(n)%spatialres
             call ESMF_ConfigFindLabel(LIS_config,"Custom "//trim(varname)//" lat max:",&
                  rc=status)
             if (status .ne. 0) then
-                reader_struc(n)%latmax = 90 - 0.5 * reader_struc(n)%spatialres
+                if (LIS_rc%lis_obs_map_proj(k).eq."latlon") then
+                    reader_struc(n)%latmax = 90 - 0.5 * res
+                else
+                    reader_struc(n)%latmax = min(90 - 0.5*res, -90 + 0.5*res + &
+                         res * nint((LIS_rc%maxLat(n) + 90 - 0.5*res)/res) + 5*res)
+                endif
             else
                 call ESMF_ConfigGetAttribute(LIS_config,reader_struc(n)%latmax,&
                      rc=status)
@@ -322,7 +336,12 @@ contains
             call ESMF_ConfigFindLabel(LIS_config,"Custom "//trim(varname)//" lat min:",&
                  rc=status)
             if (status .ne. 0) then
-                reader_struc(n)%latmin = -90 + 0.5 * reader_struc(n)%spatialres
+                if (LIS_rc%lis_obs_map_proj(k).eq."latlon") then
+                    reader_struc(n)%latmin = -90 + 0.5 * res
+                else
+                    reader_struc(n)%latmin = max(-90 + 0.5*res, -90 + 0.5*res + &
+                         res * nint((LIS_rc%minLat(n) + 90 - 0.5*res)/res) - 5*res)
+                endif
             else
                 call ESMF_ConfigGetAttribute(LIS_config,reader_struc(n)%latmin,&
                      rc=status)
@@ -330,7 +349,12 @@ contains
             call ESMF_ConfigFindLabel(LIS_config,"Custom "//trim(varname)//" lon max:",&
                  rc=status)
             if (status .ne. 0) then
-                reader_struc(n)%lonmax = 180 - 0.5 * reader_struc(n)%spatialres
+                if (LIS_rc%lis_obs_map_proj(k).eq."latlon") then
+                    reader_struc(n)%lonmax = 180 - 0.5 * res
+                else
+                    reader_struc(n)%lonmax = min(180 - 0.5*res, -180 + 0.5*res + &
+                         res * nint((LIS_rc%maxLon(n) + 180 - 0.5*res)/res) + 5*res)
+                endif
             else
                 call ESMF_ConfigGetAttribute(LIS_config,reader_struc(n)%lonmax,&
                      rc=status)
@@ -338,11 +362,20 @@ contains
             call ESMF_ConfigFindLabel(LIS_config,"Custom "//trim(varname)//" lon min:",&
                  rc=status)
             if (status .ne. 0) then
-                reader_struc(n)%lonmin = -180 + 0.5 * reader_struc(n)%spatialres
+                if (LIS_rc%lis_obs_map_proj(k).eq."latlon") then
+                    reader_struc(n)%lonmin = -180 + 0.5 * res
+                else
+                    reader_struc(n)%lonmin = max(-180 + 0.5*res, -180 + 0.5*res + &
+                         res * nint((LIS_rc%minLon(n) + 180 - 0.5*res)/res) - 5*res)
+                endif
             else
                 call ESMF_ConfigGetAttribute(LIS_config,reader_struc(n)%lonmin,&
                      rc=status)
             endif
+            write(LIS_logunit,'(a,4f12.5)') " [INFO] Custom "//trim(varname)//&
+                 " input box latmin/latmax/lonmin/lonmax: ", &
+                 reader_struc(n)%latmin, reader_struc(n)%latmax, &
+                 reader_struc(n)%lonmin, reader_struc(n)%lonmax
 
             reader_struc(n)%dlat = reader_struc(n)%spatialres
             reader_struc(n)%dlon = reader_struc(n)%spatialres
@@ -590,8 +623,16 @@ contains
 
             !-----------------------------------------------------------------------------
             !   Use interpolation if LIS is running finer than native resolution.
+            !   The LIS obs grid spacing is converted to degrees first, since
+            !   for projected grids gridDesc(10) is not the grid spacing.
             !-----------------------------------------------------------------------------
-            if(LIS_rc%obs_gridDesc(k,10).le.reader_struc(n)%dlon) then
+            reader_struc(n)%use_interp = &
+                 CustomNcReader_obsres_deg(k).le.reader_struc(n)%dlon
+            write(LIS_logunit,*) "[INFO] Custom "//trim(varname)//&
+                 " LIS obs grid spacing (deg): ", CustomNcReader_obsres_deg(k), &
+                 " native spacing (deg): ", reader_struc(n)%dlon, &
+                 " interpolate: ", reader_struc(n)%use_interp
+            if(reader_struc(n)%use_interp) then
 
                 allocate(reader_struc(n)%rlat(LIS_rc%obs_lnc(k)*LIS_rc%obs_lnr(k)))
                 allocate(reader_struc(n)%rlon(LIS_rc%obs_lnc(k)*LIS_rc%obs_lnr(k)))
@@ -1413,43 +1454,13 @@ contains
         endif
         obs_b_in = .false.
 
-        lat_offset = 1  ! no offset
-        lon_offset = 1
-
         write(LIS_logunit,*) '[INFO] Reading ',trim(fname)
         ios = nf90_open(path=trim(fname),mode=NF90_NOWRITE,ncid=nid)
         call LIS_verify(ios,'Error opening file '//trim(fname))
 
-        call LIS_verify(nf90_inq_dimid(nid, "lat",lid), &
-             "Error nf90_inq_dimid: lat")
-        call LIS_verify(nf90_inquire_dimension(nid, lid, len=latsize_file), &
-             "Error nf90_inquire_dimension:lat")
-
-        call LIS_verify(nf90_inq_dimid(nid, "lon",lid), &
-             "Error nf90_inq_dimid: lon")
-        call LIS_verify(nf90_inquire_dimension(nid, lid, len=lonsize_file), &
-             "Error nf90_inquire_dimension:lon")
-
-        ! check if the grid has the right size
-        if (latsize_file.ne.reader_struc(n)%nr.or.lonsize_file.ne.reader_struc(n)%nc) then
-            write(LIS_logunit,*) "[ERR] Dimension sizes not consistent with expectations"
-            write(LIS_logunit,*) 'lat size on file: ',latsize_file
-            write(LIS_logunit,*) 'lat size expected: ',reader_struc(n)%nr
-            write(LIS_logunit,*) 'lon size on file: ',lonsize_file
-            write(LIS_logunit,*) 'lon size expected: ',reader_struc(n)%nc
-            call LIS_endrun
-        endif
-
-        ! make sure that latitude axis is inverted
-        ios = nf90_inq_varid(nid, "lat", lid)
-        call LIS_verify(ios, 'Error nf90_inq_varid: lat')
-        ios = nf90_get_var(nid, lid, lat)
-        call LIS_verify(ios, 'Error nf90_inquire_variable: lat')
-        if (lat(1) < lat(latsize_file)) then
-            write(LIS_logunit,*) "[ERR] Reader expects inverted latitude coordinate"
-            call LIS_endrun
-        endif
-
+        ! locate the configured input box in the file (file may be larger)
+        call CustomNcReader_get_offsets(reader_struc, n, nid, fname, &
+             lat_offset, lon_offset)
 
         ! read main variable
         ios = nf90_inq_varid(nid, trim(reader_struc(n)%nc_varname), obsid)
@@ -1646,7 +1657,7 @@ contains
 
         integer                 :: ios
 
-        if(LIS_rc%obs_gridDesc(k,10).le.reader_struc(n)%dlon) then
+        if(reader_struc(n)%use_interp) then
             write(LIS_logunit,*) '[INFO] interpolating Custom ',&
                  trim(reader_struc(n)%varname), ' ',&
                  trim(fname)
@@ -2168,6 +2179,125 @@ contains
 
     end subroutine CustomNcReader_updateSsdev
 
+    !BOP
+    ! !ROUTINE: CustomNcReader_obsres_deg
+    ! \label{CustomNcReader_obsres_deg}
+    !
+    ! !INTERFACE:
+    function CustomNcReader_obsres_deg(k) result(res)
+        ! !USES:
+        use LIS_coreMod, only: LIS_rc
+        implicit none
+        integer, intent(in) :: k
+        real                :: res
+        !
+        ! !DESCRIPTION:
+        !  Returns the (approximate) grid spacing of the LIS observation grid
+        !  in degrees. For latlon and gaussian grids this is gridDesc(10). For
+        !  projected grids (mercator=1, lambert=3, polar stereographic=5)
+        !  gridDesc(10) holds a true latitude, the grid spacing in km is
+        !  stored in gridDesc(8) and is converted to degrees here.
+        !EOP
+        select case (nint(LIS_rc%obs_gridDesc(k,1)))
+        case (1, 3, 5)
+            res = LIS_rc%obs_gridDesc(k,8) / 111.195
+        case default
+            res = LIS_rc%obs_gridDesc(k,10)
+        end select
+    end function CustomNcReader_obsres_deg
+
+    !BOP
+    ! !ROUTINE: CustomNcReader_get_offsets
+    ! \label{CustomNcReader_get_offsets}
+    !
+    ! !INTERFACE:
+    subroutine CustomNcReader_get_offsets(reader_struc, n, nid, fname, &
+         lat_offset, lon_offset)
+        ! !USES:
+#if(defined USE_NETCDF3 || defined USE_NETCDF4)
+        use netcdf
+#endif
+        use LIS_coreMod, only: LIS_rc
+        use LIS_logMod
+        implicit none
+        ! !ARGUMENTS:
+        type(CustomNcReader_dec)      :: reader_struc(LIS_rc%nnest)
+        integer, intent(in)           :: n
+        integer, intent(in)           :: nid
+        character(len=*), intent(in)  :: fname
+        integer, intent(out)          :: lat_offset, lon_offset
+        !
+        ! !DESCRIPTION:
+        !  Determines the start indices of the configured input box
+        !  (latmax/lonmin, nr x nc) in an open netCDF file with 1D "lat"
+        !  (descending) and "lon" coordinates. The file may cover the box
+        !  exactly or a larger area (e.g. the global grid).
+        !EOP
+        integer                 :: lid, latsize_file, lonsize_file, ios
+        real*8, allocatable     :: lat(:), lon(:)
+        real*8                  :: res
+
+        lat_offset = 1
+        lon_offset = 1
+#if(defined USE_NETCDF3 || defined USE_NETCDF4)
+        res = reader_struc(n)%spatialres
+
+        call LIS_verify(nf90_inq_dimid(nid, "lat",lid), &
+             "Error nf90_inq_dimid: lat")
+        call LIS_verify(nf90_inquire_dimension(nid, lid, len=latsize_file), &
+             "Error nf90_inquire_dimension:lat")
+        call LIS_verify(nf90_inq_dimid(nid, "lon",lid), &
+             "Error nf90_inq_dimid: lon")
+        call LIS_verify(nf90_inquire_dimension(nid, lid, len=lonsize_file), &
+             "Error nf90_inquire_dimension:lon")
+
+        allocate(lat(latsize_file), lon(lonsize_file))
+        ios = nf90_inq_varid(nid, "lat", lid)
+        call LIS_verify(ios, 'Error nf90_inq_varid: lat')
+        ios = nf90_get_var(nid, lid, lat)
+        call LIS_verify(ios, 'Error nf90_get_var: lat')
+        ios = nf90_inq_varid(nid, "lon", lid)
+        call LIS_verify(ios, 'Error nf90_inq_varid: lon')
+        ios = nf90_get_var(nid, lid, lon)
+        call LIS_verify(ios, 'Error nf90_get_var: lon')
+
+        if (lat(1) < lat(latsize_file)) then
+            write(LIS_logunit,*) "[ERR] Reader expects inverted latitude coordinate: ",&
+                 trim(fname)
+            call LIS_endrun
+        endif
+
+        lat_offset = nint((lat(1) - reader_struc(n)%latmax) / res) + 1
+        lon_offset = nint((reader_struc(n)%lonmin - lon(1)) / res) + 1
+
+        if (lat_offset < 1 .or. lon_offset < 1 .or. &
+             lat_offset + reader_struc(n)%nr - 1 > latsize_file .or. &
+             lon_offset + reader_struc(n)%nc - 1 > lonsize_file) then
+            write(LIS_logunit,*) "[ERR] Input box not contained in file ", trim(fname)
+            write(LIS_logunit,*) '  file lat range: ', lat(latsize_file), lat(1), &
+                 ' size ', latsize_file
+            write(LIS_logunit,*) '  file lon range: ', lon(1), lon(lonsize_file), &
+                 ' size ', lonsize_file
+            write(LIS_logunit,*) '  box lat range:  ', reader_struc(n)%latmin, &
+                 reader_struc(n)%latmax, ' nr ', reader_struc(n)%nr
+            write(LIS_logunit,*) '  box lon range:  ', reader_struc(n)%lonmin, &
+                 reader_struc(n)%lonmax, ' nc ', reader_struc(n)%nc
+            call LIS_endrun
+        endif
+
+        if (abs(lat(lat_offset) - reader_struc(n)%latmax) > 0.01*res .or. &
+             abs(lon(lon_offset) - reader_struc(n)%lonmin) > 0.01*res) then
+            write(LIS_logunit,*) "[ERR] Input box not aligned with file grid ", trim(fname)
+            write(LIS_logunit,*) '  file lat/lon at offset: ', lat(lat_offset), lon(lon_offset)
+            write(LIS_logunit,*) '  expected latmax/lonmin: ', &
+                 reader_struc(n)%latmax, reader_struc(n)%lonmin
+            call LIS_endrun
+        endif
+
+        deallocate(lat, lon)
+#endif
+    end subroutine CustomNcReader_get_offsets
+
     function CustomNcReader_timeidx(ntimes)
         use LIS_coreMod,  only : LIS_rc
         use LIS_logMod
@@ -2242,42 +2372,13 @@ contains
 
         unc_b_in = .false.
 
-        lat_offset = 1  ! no offset
-        lon_offset = 1
-
         write(LIS_logunit,*) '[INFO] Reading ',trim(fname)
         ios = nf90_open(path=trim(fname),mode=NF90_NOWRITE,ncid=nid)
         call LIS_verify(ios,'Error opening file '//trim(fname))
 
-        call LIS_verify(nf90_inq_dimid(nid, "lat",lid), &
-             "Error nf90_inq_dimid: lat")
-        call LIS_verify(nf90_inquire_dimension(nid, lid, len=latsize_file), &
-             "Error nf90_inquire_dimension:lat")
-
-        call LIS_verify(nf90_inq_dimid(nid, "lon",lid), &
-             "Error nf90_inq_dimid: lon")
-        call LIS_verify(nf90_inquire_dimension(nid, lid, len=lonsize_file), &
-             "Error nf90_inquire_dimension:lon")
-
-        ! check if the grid has the right size
-        if (latsize_file.ne.reader_struc(n)%nr.or.lonsize_file.ne.reader_struc(n)%nc) then
-            write(LIS_logunit,*) "[ERR] Dimension sizes not consistent with expectations"
-            write(LIS_logunit,*) 'lat size on file: ',latsize_file
-            write(LIS_logunit,*) 'lat size expected: ',reader_struc(n)%nr
-            write(LIS_logunit,*) 'lon size on file: ',lonsize_file
-            write(LIS_logunit,*) 'lon size expected: ',reader_struc(n)%nc
-            call LIS_endrun
-        endif
-
-        ! make sure that latitude axis is inverted
-        ios = nf90_inq_varid(nid, "lat", lid)
-        call LIS_verify(ios, 'Error nf90_inq_varid: lat')
-        ios = nf90_get_var(nid, lid, lat)
-        call LIS_verify(ios, 'Error nf90_inquire_variable: lat')
-        if (lat(1) < lat(latsize_file)) then
-            write(LIS_logunit,*) "[ERR] Reader expects inverted latitude coordinate"
-            call LIS_endrun
-        endif
+        ! locate the configured input box in the file (file may be larger)
+        call CustomNcReader_get_offsets(reader_struc, n, nid, fname, &
+             lat_offset, lon_offset)
 
         ! read main variable
         ios = nf90_inq_varid(nid, trim(varname), obsid)
