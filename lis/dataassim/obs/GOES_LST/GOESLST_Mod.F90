@@ -846,6 +846,8 @@ contains
     integer, allocatable :: ccnt(:)
     integer              :: nvalid, ncellv
     integer              :: cloud, surf
+    logical              :: has_pqi       ! .true. for algorithm v02 (PQI present)
+    logical, save        :: warned_v01 = .false.
     real                 :: vza
 
     ok = .false.
@@ -907,10 +909,22 @@ contains
     ios = nf90_get_var(nid, varid, buf2d)
     call LIS_verify(ios, 'GOES LST: get DQF: '//trim(nf90_strerror(ios))//' in '//trim(fname))
     dqf = reshape(buf2d, (/nx*ny/))
-    call LIS_verify(nf90_inq_varid(nid, "PQI", varid), 'GOES LST: PQI')
-    ios = nf90_get_var(nid, varid, buf2d)
-    call LIS_verify(ios, 'GOES LST: get PQI: '//trim(nf90_strerror(ios))//' in '//trim(fname))
-    pqi = reshape(buf2d, (/nx*ny/))
+    ! PQI only exists in algorithm v02 files (from 2021 day 232 on);
+    ! algorithm v01 files carry a bit-packed DQF instead
+    has_pqi = nf90_inq_varid(nid, "PQI", varid).eq.NF90_NOERR
+    if (has_pqi) then
+       ios = nf90_get_var(nid, varid, buf2d)
+       call LIS_verify(ios, 'GOES LST: get PQI: '//trim(nf90_strerror(ios))//' in '//trim(fname))
+       pqi = reshape(buf2d, (/nx*ny/))
+    else
+       pqi = 0
+       if (.not.warned_v01) then
+          write(LIS_logunit,*) '[INFO] '//trim(s%prefix)//': algorithm v01 file (no PQI), ', &
+               'using bit-packed DQF; no snow/ice or probably-clear information ', &
+               'available, snow is screened by the LSM obs QC only'
+          warned_v01 = .true.
+       endif
+    endif
     deallocate(buf2d)
     ios = nf90_close(nid)
 
@@ -927,7 +941,24 @@ contains
        if (dqf(p).lt.0)  dqf(p) = dqf(p) + 65536
        if (pqi(p).lt.0)  pqi(p) = pqi(p) + 65536
        if (lst(p).eq.65535 .or. lst(p).lt.9200 .or. lst(p).gt.61200) cycle
-       if (dqf(p).eq.65535 .or. dqf(p).gt.s%max_dqf) cycle
+       if (dqf(p).eq.65535) cycle
+       if (.not.has_pqi) then
+          ! algorithm v01 DQF bits: 2 invalid input, 4 cloudy,
+          ! 8 degraded (local zenith angle threshold exceeded),
+          ! 16 water surface, 32 LST out of range; 0 = good retrieval.
+          if (iand(dqf(p), 2+4+16+32).ne.0) cycle
+          ! degraded large-view-angle retrievals only if maximum DQF >= 1
+          if (iand(dqf(p), 8).ne.0 .and. s%max_dqf.lt.1) cycle
+          lstk(p) = real(lst(p)) * lsc + lof
+          if (lstk(p).lt.230.0 .or. lstk(p).gt.345.0) then
+             lstk(p) = LIS_rc%udef
+             cycle
+          endif
+          nvalid = nvalid + 1
+          cycle
+       endif
+       ! algorithm v02: DQF 0 high, 1 medium, 2 low quality, 3 no retrieval
+       if (dqf(p).gt.s%max_dqf) cycle
        if (pqi(p).eq.65535) cycle
        ! cloud condition (bits 3-4): 0 clear, 4 probably clear, 8/12 cloudy
        cloud = iand(pqi(p), 12)

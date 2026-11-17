@@ -57,7 +57,12 @@ This branch adds:
    - Pattern: `<dir>/YYYY/DDD/OR_ABI-L2-LSTC-*_sYYYYDDDHH*.nc`, searched for the current and previous hour.
    - A file is processed in the step in which its **scan start** lies in `(now − ts, now]`.
    - The listing is done on the master processor and broadcast to the others.
-3. **Pixel QC.** A pixel must pass all of:
+3. **Pixel QC.** The QC depends on the ABI LST algorithm version, which is detected per file. In this archive both G16 and G17 switched on **2021 day 232 (20 Aug 2021)**.
+   - **v01** (no `PQI` variable): `DQF` is bit-packed (2 invalid input, 4 cloudy, 8 degraded by local zenith angle, 16 water, 32 LST out of range).
+     - Pixels with any of the bits 2, 4, 16 or 32 set are rejected.
+     - Bit 8 is accepted only if `maximum DQF ≥ 1`.
+     - There is no snow/ice or probably-clear information, so snow is screened only by the LSM observation QC.
+   - **v02** (`PQI` present): a pixel must pass all of the checks below.
    - `LST` raw value in [9200, 61200] and scaled value in 230–345 K; fill = 65535
    - `DQF ≤ maximum DQF` (0 high, 1 medium, 2 low)
    - `PQI` cloud bits = clear (or probably clear, if allowed)
