@@ -1391,27 +1391,18 @@ contains
         integer                 :: numvalidobs
         real                    :: obs_in_min, obs_in_max, obs_ip_min, obs_ip_max
         integer                 :: obs_in_count, obs_ip_count
-        ! Read and apply CGLS QFLAG (before nf90_close!)
-        logical*1               :: qflag_b
-        integer                 :: qflag_id
-        integer                 :: qflag(reader_struc(n)%nc,reader_struc(n)%nr)  ! Add to declarations
-        integer                 :: file_year, flen, ios_year
-        logical                 :: is_qflag_8bit
+        ! CGLS QFLAG: bit width is taken from the netCDF type of QFLAG
+        ! (8 bit: Collection 300m V1, 16 bit: Collection 1km V2)
+        integer                 :: qflag_id, qflag_xtype, qflag_nbits
+        integer                 :: qflag(reader_struc(n)%nc,reader_struc(n)%nr)
+        ! 300m V2 inverts the meaning of QFLAG bit 1 (1 = water)
+        character(len=64)       :: product_version
+        integer                 :: qflag_water
 
 #if !(defined USE_NETCDF3 || defined USE_NETCDF4)
         write(LIS_logunit,*) "[ERR] read_CustomNetCDF requires NETCDF"
         call LIS_endrun
 #else
-
-        qflag_b = .false.
-        ! Detect file year from filename pattern ..._YYYY_MM_DD.nc
-        file_year = -9999
-        is_qflag_8bit = .false.
-        flen = len_trim(fname)
-        if (flen >= 13) then
-            read(fname(flen-12:flen-9), '(i4)', iostat=ios_year) file_year
-            if (ios_year == 0 .and. file_year >= 2020) is_qflag_8bit = .true.
-        endif
 
         if (reader_struc(n)%obs_pert_option.eq.2) then
             allocate(observation_unc(reader_struc(n)%nc,reader_struc(n)%nr))
@@ -1486,27 +1477,104 @@ contains
         endif
 
         ! Quality Flag check section
+        qflag_nbits = 0
         ios = nf90_inq_varid(nid, "QFLAG", qflag_id)
         if (ios == NF90_NOERR) then
+            ios = nf90_inquire_variable(nid, qflag_id, xtype=qflag_xtype)
+            call LIS_verify(ios, 'Error nf90_inquire_variable: QFLAG')
             ios = nf90_get_var(nid, qflag_id, qflag, &
                 start=(/lon_offset,lat_offset/), &
                 count=(/reader_struc(n)%nc,reader_struc(n)%nr/))
             call LIS_verify(ios, 'Error reading QFLAG')
 
-            if (is_qflag_8bit) then
-                where(qflag == 255) observation = LIS_rc%udef
-                write(LIS_logunit,*) '[INFO] Applied CGLS QFLAG filtering (8-bit, year>=2020)'
+            select case (qflag_xtype)
+            case (NF90_BYTE)
+                qflag_nbits = 8
+            case (NF90_SHORT)
+                qflag_nbits = 16
+#if (defined USE_NETCDF4)
+            case (NF90_UBYTE)
+                qflag_nbits = 8
+            case (NF90_USHORT)
+                qflag_nbits = 16
+#endif
+            case default
+                ! QFLAG was stored with a wider type (e.g. after regridding):
+                ! infer the width from the values, 1km flags use bits > 8
+                if (any(qflag > 255 .and. qflag /= 65535)) then
+                    qflag_nbits = 16
+                else
+                    qflag_nbits = 8
+                endif
+                write(LIS_logunit,*) '[WARN] QFLAG has unexpected netCDF type ', &
+                     qflag_xtype, ', inferred ', qflag_nbits, '-bit flags from values'
+            end select
+
+            ! signed byte/short types return 255/65535 as negative numbers
+            if (qflag_nbits == 8) then
+                qflag = iand(qflag, 255)
             else
-                where(qflag == 65535) observation = LIS_rc%udef
-                write(LIS_logunit,*) '[INFO] Applied CGLS QFLAG filtering (16-bit, year<2020)'
+                qflag = iand(qflag, 65535)
             endif
-            qflag_b = .true.
         else
-            write(LIS_logunit,*) '[WARN] QFLAG not found'
+            write(LIS_logunit,*) '[WARN] QFLAG not found, no CGLS QC applied'
+        endif
+
+        ! value of QFLAG bit 1 that marks water: 0 in 300m V1, 1 in 300m V2
+        qflag_water = 0
+        product_version = ''
+        ios = nf90_get_att(nid, NF90_GLOBAL, "product_version", product_version)
+        if (ios == NF90_NOERR) then
+            if (product_version(1:2) == 'V2') qflag_water = 1
         endif
 
         ios = nf90_close(ncid=nid)
         call LIS_verify(ios,'Error closing file '//trim(fname))
+
+        ! Apply CGLS QFLAG. Bits are numbered from 1 (LSB) as in the CGLS
+        ! product user manuals.
+        if (qflag_nbits == 8) then
+            ! Collection 300m V1.0 (PROBA-V) and V1.1 (Sentinel-3 OLCI)
+            !   bit 1   (1)  : 0 = water, 1 = land
+            !                  (inverted in 300m V2.0: 1 = water, 0 = land)
+            !   bit 2   (2)  : 0 = nonEBF, 1 = EBF
+            !   bit 5   (16) : EBF computed from previous dekad or missing
+            !   bit 6:7 (96) : nonEBF, 11 = nearest data in 5 days or missing
+            !   255          : missing
+            write(LIS_logunit,*) '[INFO] CGLS product_version: ', trim(product_version), &
+                 ', QFLAG bit 1 water value: ', qflag_water
+            do r=1, reader_struc(n)%nr
+                do c=1, reader_struc(n)%nc
+                    if (qflag(c,r) == 255) then
+                        observation(c,r) = LIS_rc%udef
+                    elseif (iand(qflag(c,r), 1) == qflag_water) then
+                        observation(c,r) = LIS_rc%udef
+                    elseif (iand(qflag(c,r), 2) /= 0) then
+                        if (iand(qflag(c,r), 16) /= 0) observation(c,r) = LIS_rc%udef
+                    else
+                        if (iand(qflag(c,r), 96) == 96) observation(c,r) = LIS_rc%udef
+                    endif
+                end do
+            end do
+            write(LIS_logunit,*) '[INFO] Applied CGLS 300m QFLAG filtering (8-bit)'
+        elseif (qflag_nbits == 16) then
+            ! Collection 1km V2 (SPOT-VGT and PROBA-V), same as read_CGLSlai
+            !   bit 1  (1)    : sea
+            !   bit 3  (4)    : filled
+            !   bit 6  (32)   : input reflectances invalid
+            !   bit 7  (64)   : LAI out of range or invalid
+            !   bit 13 (4096) : filled with climatology
+            !   bit 14 (8192) : filled with interpolation
+            do r=1, reader_struc(n)%nr
+                do c=1, reader_struc(n)%nc
+                    if (qflag(c,r) == 65535 .or. &
+                        iand(qflag(c,r), 1+4+32+64+4096+8192) /= 0) then
+                        observation(c,r) = LIS_rc%udef
+                    endif
+                end do
+            end do
+            write(LIS_logunit,*) '[INFO] Applied CGLS 1km QFLAG filtering (16-bit)'
+        endif
 
 
         ! the data is already read into 'observation', but we have to replace
@@ -1536,29 +1604,6 @@ contains
                          .or.(observation(c, r) < reader_struc(n)%qcmin_value) &
                          .or.(observation(c, r) > reader_struc(n)%qcmax_value)) then
                         observation(c, r) = LIS_rc%udef
-                    endif
-                    if (qflag_b) then
-                        if (is_qflag_8bit) then
-                            ! Post-2020 (8-bit)
-                            ! Bit1: 0=Water, 1=Land
-                              if (iand(qflag(c,r), 1) == 1) then          ! Bit1=1: Water pixel
-                                   observation(c,r) = LIS_rc%udef
-                              else                                          
-                                   if (iand(qflag(c,r), 2) /= 0) then      ! EBF pixel (Bit2=1)
-                                        if (iand(qflag(c,r), 16) == 16) observation(c,r) = LIS_rc%udef
-                                   else                                      ! nonEBF pixel (Bit2=0)
-                                        if (iand(qflag(c,r), 96) == 96) observation(c,r) = LIS_rc%udef
-                                   endif
-                              endif
-                        else
-                            ! Pre-2020 (16-bit, keep legacy logic)
-                            if (iand(qflag(c,r), 1) == 1) then
-                                observation(c,r) = LIS_rc%udef
-                            elseif (iand(qflag(c,r), 32) == 32 .or. &
-                                    iand(qflag(c,r), 192) == 192) then
-                                observation(c,r) = LIS_rc%udef
-                            endif
-                        endif
                     endif
                     ! fill obs_in and obs_b_in, which are required further on
                     obs_in(c+(r-1)*reader_struc(n)%nc) = observation(c,r)
