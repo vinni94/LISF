@@ -67,7 +67,9 @@ This branch adds:
    - `DQF ≤ maximum DQF` (0 high, 1 medium, 2 low)
    - `PQI` cloud bits = clear (or probably clear, if allowed)
    - input-data-bad bit = 0 and AOD-out-of-range bit = 0
-   - surface type = land; snow/ice only if not excluded; inland water and coastal always rejected
+   - surface type = land; snow/ice only if not excluded; inland water and coastal always rejected.
+     Note: the PQI metadata says 0 = land, 64 = snow/ice, but in the actual v02 data the two are
+     swapped (64 = snow-free land, 0 = snow/ice), so the code treats 0 as snow.
    - large-view-angle bit = 0 and computed view zenith ≤ maximum
 4. **Navigation and regridding.**
    - Pixels are geolocated with the GOES-R PUG fixed-grid equations. The projection parameters are read from each file, so G16, G17 and G18 and different sectors work.
@@ -140,7 +142,7 @@ Number of state variables:                           4                # 4 SM lay
 Data assimilation exclude analysis increments:       1                # 1 = obs-only diagnostic run, 0 = DA
 Data assimilation output processed observations:     1                # writes DAOBS
 Data assimilation output innovations:                1                # writes EnKF/…_innov files
-Data assimilation scaling strategy:                  "none"           # "CDF matching" | "Normal deviate scaling"
+Data assimilation scaling strategy:                  "none"           # "CDF matching" | "Normal deviate scaling" | "Neighbor Anomaly Scaling"
 Data assimilation observation domain file:           "./lis_input_9km.nc"
 
 State attributes file:                    "./…/states/attribs.a01.txt"            # SM (dLST) or attribs.goes_lst.txt (LST)
@@ -175,11 +177,15 @@ All labels start with the obs set name: `GOES dLST …` or `GOES LST …`.
 | `regridding method:` | `"auto"` (default), `"average"`, `"nearest"` | all |
 | `minimum valid fraction:` | 0.5 — minimum share of valid GOES pixels in a LIS cell | `average` only |
 | `model sampling minute:` | 2 — minute after the hour at which model `trad` is sampled; keep it at about the scan start/midpoint | all |
-| `model CDF file:` | path | if scaling ≠ none |
-| `observation CDF file:` | path | if scaling ≠ none |
-| `CDF variable name:` | `dLST` / `LST` | if scaling ≠ none |
+| `model CDF file:` | path | CDF matching / normal deviate |
+| `observation CDF file:` | path | CDF matching / normal deviate |
+| `CDF variable name:` | `dLST` / `LST` | CDF matching / normal deviate |
 | `number of bins in the CDF:` | 100 | CDF matching |
-| `use scaled standard deviation model:` | 0 / 1 (default 0) | if scaling ≠ none |
+| `use scaled standard deviation model:` | 0 / 1 (default 0) | CDF matching / normal deviate |
+| `neighbor climatology file:` | path | Neighbor Anomaly Scaling |
+| `neighbor climatology variable name:` | `nonirr_neighbor` | Neighbor Anomaly Scaling |
+| `model climatology file:` | path | Neighbor Anomaly Scaling |
+| `model climatology variable name:` | `dLST_climatology` / `LST_climatology` | Neighbor Anomaly Scaling |
 
 Example (ΔLST):
 
@@ -268,6 +274,49 @@ No new options are needed. The reader now works on lambert, mercator and polar-s
 1. **Obs-only run**: `scaling strategy: "none"` and `exclude analysis increments: 1`. Produces DAOBS and innovations, i.e. matched obs and model values.
 2. **Build CDFs** from these pairs, per cell, with variable name `dLST` or `LST`.
 3. **DA run**: `scaling strategy: "CDF matching"` (plus the CDF file options) and `exclude analysis increments: 0`.
+
+### 6.1 Neighbor Anomaly Scaling (irrigation-preserving)
+
+The same scheme as `SMAP(NASA)` `"Neighbor Anomaly Scaling"`. Each observation is referenced to the climatology of the surrounding **non-irrigated** cells, not to its own, and that departure is added to the cell's model climatology:
+
+```
+y* = y − nbr_clim(t) + model_clim(t)
+```
+
+This is a pure shift per cell and time of year, and the observation error is not rescaled. An irrigated cell that is persistently cooler (smaller ΔLST) than its neighbours keeps that departure. CDF matching against the cell's own climatology would remove it.
+
+Differences from the SMAP version (which uses the UTC model day, `LIS_rc%doy`):
+- The time index is taken **per cell** from the local solar day of the observation: the event day for ΔLST, snapshots and means.
+- For `instantaneous` LST it also uses the local solar hour of the scan, if the files resolve it.
+- A **composite** uses the mean shift over its valid days. Because the shift is linear, this equals compositing shifted daily values.
+- Observations are **dropped**, not clipped, if either climatology is undefined or the shifted value leaves the valid range (ΔLST −20…40 K, LST 230…345 K). The counts are logged every step.
+
+Files have the same layout as the SMAP ones, and the core routines `LIS_getCDFattributes_irr` / `read_IrrAnomalyAndClimData` read them:
+- variables `(ntimes, ngrid)` on the global obs land grid
+- `_FillValue = -9999`
+- global attribute `temporal_resolution = ntimes`
+
+| `ntimes` | Index |
+|---|---|
+| 1 | constant |
+| 12 | month |
+| 365 / 366 | calendar day of year (leap-aware, as pandas `dayofyear`) |
+| 24 | local solar hour (`instantaneous` only) |
+| 288 | month × local solar hour, index `(month−1)·24 + hour + 1` (`instantaneous` only) |
+
+Both files must have the same `ntimes`.
+
+Build both files from the obs-only run of step 1 (DAOBS = obs, DAOBS − innov = model):
+- `nbr_clim`: the DOY climatology of the GOES ΔLST mean over the k nearest non-irrigated neighbours of each cell, using the same pairing as for SMAP.
+- `model_clim`: the model ΔLST DOY climatology of the cell.
+
+```
+Data assimilation scaling strategy:                 "Neighbor Anomaly Scaling"
+GOES dLST neighbor climatology file:                ./GOES_dLST_nonirr_neighbor_DOY.nc
+GOES dLST neighbor climatology variable name:       nonirr_neighbor
+GOES dLST model climatology file:                   ./LIS_dLST_climatology_DOY.nc
+GOES dLST model climatology variable name:          dLST_climatology
+```
 
 Example run setup (9 km lambert domain, western US): `/staging/leuven/stg_00024/OUTPUT/vinayakh/SM_OL_9km`
 

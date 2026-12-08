@@ -76,15 +76,44 @@
 !                                       model skin temperature is sampled
 !                                       (default 2)
 !   Data assimilation scaling strategy: none | CDF matching |
-!                                       Normal deviate scaling
-!   <P> model CDF file:                 (if scaling)
-!   <P> observation CDF file:           (if scaling)
-!   <P> CDF variable name:              (if scaling, default LST or dLST)
+!                                       Normal deviate scaling |
+!                                       Neighbor Anomaly Scaling
+!   <P> model CDF file:                 (CDF matching / normal deviate)
+!   <P> observation CDF file:           (CDF matching / normal deviate)
+!   <P> CDF variable name:              (CDF matching / normal deviate,
+!                                        default LST or dLST)
 !   <P> number of bins in the CDF:      (CDF matching)
-!   <P> use scaled standard deviation model: 0/1 (if scaling)
+!   <P> use scaled standard deviation model: 0/1 (CDF matching / normal deviate)
+!   <P> neighbor climatology file:      (Neighbor Anomaly Scaling)
+!   <P> neighbor climatology variable name: (default nonirr_neighbor)
+!   <P> model climatology file:         (Neighbor Anomaly Scaling)
+!   <P> model climatology variable name: (default dLST_climatology or
+!                                        LST_climatology)
+!
+!  Neighbor Anomaly Scaling (same scheme as SMAP(NASA), used to keep the
+!  irrigation signal): the observation is referenced to the climatology of
+!  the surrounding non-irrigated cells instead of its own climatology, and
+!  the departure is added to the model climatology of the cell,
+!      y* = y - nbr_clim(t) + model_clim(t)
+!  i.e. a pure shift per cell and time of year. An irrigated cell that is
+!  persistently cooler (smaller dLST) than its non-irrigated neighbours
+!  keeps that departure, which CDF matching against its own climatology
+!  would remove. Unlike SMAP, the time index t is taken per cell from the
+!  local solar day of the observation (the event day for dLST and daily
+!  aggregates, the local solar hour as well for instantaneous LST), and a
+!  composite uses the mean shift over its valid days. Both files have the
+!  layout of the SMAP files: variables (ntimes, ngrid) on the global obs
+!  land grid, fill -9999, global attribute temporal_resolution = ntimes,
+!  with ntimes:
+!      1 constant, 12 monthly, 365/366 calendar day of year,
+!      24 local solar hour, 288 month x local solar hour
+!  (hour-resolving files only for "instantaneous"). Observations whose
+!  neighbour or model climatology is undefined, or whose shifted value
+!  leaves the valid range, are dropped.
 !
 ! !REVISION HISTORY:
 !  17 Nov 2026: Vinayak Huggannavar; initial implementation
+!  02 Dec 2026: Vinayak Huggannavar; Neighbor Anomaly Scaling (as SMAP)
 !
 !EOP
 module GOESLST_Mod
@@ -178,6 +207,14 @@ module GOESLST_Mod
      real,    allocatable  :: obs_mu(:,:)
      real,    allocatable  :: model_sigma(:,:)
      real,    allocatable  :: obs_sigma(:,:)
+     ! Neighbor Anomaly Scaling: climatologies (obs_ngrid, ntimes), number
+     ! of seasonal steps (1, 12, 365, 366) and of local hours (1 or 24)
+     logical               :: nbr_anom = .false.
+     real,    allocatable  :: nbr_clim(:,:)
+     real,    allocatable  :: model_clim(:,:)
+     integer               :: clim_nseas = 0
+     integer               :: clim_nhr = 1
+     real,    allocatable  :: bc_off(:)       ! (ncell) shift for the obs in obs_current
   end type GOESLST_dec
 
   type(GOESLST_dec), allocatable, save :: GOESLST_struc(:,:)   ! (nnest, ndas)
@@ -295,7 +332,7 @@ contains
     character*40, allocatable :: vname(:)
     real,         allocatable :: varmin(:), varmax(:)
     character*256          :: cval, modelscalingfile, obsscalingfile
-    character*100          :: scalingvarname
+    character*100          :: scalingvarname, nbrvarname
     character*50           :: P
     real                   :: rval
     integer                :: ival
@@ -461,6 +498,8 @@ contains
        allocate(s%newobs(s%ncell))
        allocate(s%newkey(s%ncell))
        allocate(s%last_day(s%ncell))
+       allocate(s%bc_off(s%ncell))
+       s%bc_off = LIS_rc%udef
        s%obs_val = LIS_rc%udef
        s%obs_vza = 999.0
        s%obs_time = 0.0d0
@@ -483,7 +522,61 @@ contains
        ! scaling options
        !---------------------------------------------------------------
        s%useSsdevScal = 0
-       if (LIS_rc%dascaloption(k).ne."none") then
+       s%nbr_anom = .false.
+       if (LIS_rc%dascaloption(k).eq."Neighbor Anomaly Scaling") then
+          ! pure shift: the observation error is not rescaled
+          s%nbr_anom = .true.
+          call cfg_char_req(trim(P)//" neighbor climatology file:", modelscalingfile)
+          call cfg_char_req(trim(P)//" model climatology file:", obsscalingfile)
+          call cfg_char(trim(P)//" neighbor climatology variable name:", nbrvarname, &
+               "nonirr_neighbor")
+          if (s%mode.eq.LSTOP_DLST .or. s%mode.eq.LSTOP_DLSTCOMP) then
+             call cfg_char(trim(P)//" model climatology variable name:", scalingvarname, &
+                  "dLST_climatology")
+          else
+             call cfg_char(trim(P)//" model climatology variable name:", scalingvarname, &
+                  "LST_climatology")
+          endif
+
+          ! number of time steps (from temporal_resolution of both files)
+          call LIS_getCDFattributes_irr(k, modelscalingfile, obsscalingfile, &
+               s%ntimes, ngrid)
+          select case (s%ntimes)
+          case (1, 12, 365, 366)
+             s%clim_nhr = 1
+          case (24, 288)
+             s%clim_nhr = 24
+          case default
+             write(LIS_logunit,*) '[ERR] '//trim(P)//' Neighbor Anomaly Scaling: '//&
+                  'temporal_resolution must be 1, 12, 365, 366, 24 or 288, got ', s%ntimes
+             call LIS_endrun()
+          end select
+          s%clim_nseas = s%ntimes / s%clim_nhr
+          if (s%clim_nhr.eq.24 .and. s%mode.ne.LSTOP_INST) then
+             write(LIS_logunit,*) '[ERR] '//trim(P)//' Neighbor Anomaly Scaling: '//&
+                  'hour-resolving climatologies (24, 288) are only valid for the '//&
+                  '"instantaneous" aggregation'
+             call LIS_endrun()
+          endif
+          if (s%clim_nhr.eq.1 .and. s%mode.eq.LSTOP_INST) then
+             write(LIS_logunit,*) '[WARN] '//trim(P)//' Neighbor Anomaly Scaling with '//&
+                  '"instantaneous" LST and a climatology without local hour: '//&
+                  'the diurnal cycle is not accounted for'
+          endif
+
+          allocate(s%nbr_clim(LIS_rc%obs_ngrid(k), s%ntimes))
+          allocate(s%model_clim(LIS_rc%obs_ngrid(k), s%ntimes))
+          s%nbr_clim = LIS_rc%udef
+          s%model_clim = LIS_rc%udef
+          call read_IrrAnomalyAndClimData(n, k, s%ntimes, LIS_rc%obs_ngrid(k), &
+               modelscalingfile, nbrvarname, s%nbr_clim, &
+               obsscalingfile, scalingvarname, s%model_clim)
+          write(LIS_logunit,*) '[INFO] '//trim(P)//' Neighbor Anomaly Scaling: ', &
+               s%clim_nseas, ' seasonal steps x ', s%clim_nhr, ' local hours; neighbor: ', &
+               trim(modelscalingfile), ' (', trim(nbrvarname), '); model: ', &
+               trim(obsscalingfile), ' (', trim(scalingvarname), ')'
+
+       elseif (LIS_rc%dascaloption(k).ne."none") then
           call cfg_int(trim(P)//" use scaled standard deviation model:", s%useSsdevScal, 0)
           call cfg_char_req(trim(P)//" model CDF file:", modelscalingfile)
           call cfg_char_req(trim(P)//" observation CDF file:", obsscalingfile)
@@ -519,7 +612,8 @@ contains
              endif
           else
              write(LIS_logunit,*) '[ERR] '//trim(P)//' supports the scaling options '//&
-                  '"none", "CDF matching" and "Normal deviate scaling"'
+                  '"none", "CDF matching", "Normal deviate scaling" and '//&
+                  '"Neighbor Anomaly Scaling"'
              call LIS_endrun()
           endif
        endif
@@ -969,7 +1063,7 @@ contains
     ios = nf90_get_var(nid, varid, buf2d, start=(/g%i0,g%j0/), count=(/ni,nj/))
     call LIS_verify(ios, 'GOES LST: get DQF: '//trim(nf90_strerror(ios))//' in '//trim(fname))
     dqf = reshape(buf2d, (/nw/))
-    ! PQI only exists in algorithm v02 files (from 2021 day 232 on);
+    ! PQI only exists in algorithm v02 files (from 2021 day 231, ~18 UTC, on);
     ! algorithm v01 files carry a bit-packed DQF instead
     has_pqi = nf90_inq_varid(nid, "PQI", varid).eq.NF90_NOERR
     if (has_pqi) then
@@ -1017,10 +1111,14 @@ contains
           ! input data bad/missing, AOD out of range or missing
           if (iand(pqi(w), 16).ne.0) cycle
           if (iand(pqi(w), 32).ne.0) cycle
-          ! surface type (bits 7-8): 0 land, 64 snow/ice, 128 inland water, 192 coastal
+          ! surface type (bits 7-8): 128 inland water, 192 coastal.
+          ! NOTE: the file metadata says 0 = land, 64 = snow/ice, but in the
+          ! actual v02 data (G16/G17/G18, 2021-2023) the two are swapped:
+          ! snow-free land is flagged 64 (~100% of pixels in summer) and
+          ! snow-covered land is flagged 0 (e.g. High Sierra in winter).
           surf = iand(pqi(w), 192)
           if (surf.eq.128 .or. surf.eq.192) cycle
-          if (surf.eq.64 .and. s%exclude_snow.eq.1) cycle
+          if (surf.eq.0 .and. s%exclude_snow.eq.1) cycle
           ! large view angle flag
           if (iand(pqi(w), 2048).ne.0) cycle
        endif
@@ -1273,6 +1371,61 @@ contains
     ok = .true.
   end subroutine window_mean
 
+!------------------------------------------------------------------------
+! Neighbor Anomaly Scaling helpers
+!------------------------------------------------------------------------
+
+  ! climatology time index for local solar day dd and local solar hour hr
+  ! (hr is used only for hour-resolving climatologies)
+  integer function nbr_clim_index(s, dd, hr)
+    type(GOESLST_dec), intent(in) :: s
+    integer, intent(in) :: dd, hr
+    integer :: y, m, d, doy, is
+    call LSTop_civil_from_days(dd, y, m, d, doy)
+    select case (s%clim_nseas)
+    case (12)
+       is = m
+    case (365)
+       is = min(doy, 365)
+    case (366)
+       is = doy
+    case default
+       is = 1
+    end select
+    if (s%clim_nhr.eq.24) then
+       nbr_clim_index = (is - 1) * 24 + min(max(hr, 0), 23) + 1
+    else
+       nbr_clim_index = is
+    endif
+  end function nbr_clim_index
+
+  ! shift model_clim - nbr_clim for obs grid point gid at (dd, hr);
+  ! LIS_rc%udef if either climatology is undefined
+  real function nbr_offset(s, gid, dd, hr)
+    use LIS_coreMod, only : LIS_rc
+    type(GOESLST_dec), intent(in) :: s
+    integer, intent(in) :: gid, dd, hr
+    integer :: it
+    real    :: vn, vm
+    nbr_offset = LIS_rc%udef
+    it = nbr_clim_index(s, dd, hr)
+    vn = s%nbr_clim(gid, it)
+    vm = s%model_clim(gid, it)
+    if (vn.eq.LIS_rc%udef .or. vm.eq.LIS_rc%udef) return
+    if (vn.ne.vn .or. vm.ne.vm) return          ! NaN
+    nbr_offset = vm - vn
+  end function nbr_offset
+
+  ! local solar hour (0-23) of time t at longitude lon
+  integer function local_solar_hour(t, lon)
+    real*8, intent(in) :: t
+    real,   intent(in) :: lon
+    real*8 :: tl
+    tl = t + dble(lon) * 240.0d0
+    local_solar_hour = int((tl - floor(tl / 86400.0d0) * 86400.0d0) / 3600.0d0)
+    local_solar_hour = min(max(local_solar_hour, 0), 23)
+  end function local_solar_hour
+
 !BOP
 ! !ROUTINE: read_GOESLST
 ! \label{read_GOESLST}
@@ -1327,6 +1480,8 @@ contains
     logical                :: data_upd, data_upd_flag_local
     logical                :: data_upd_flag(LIS_npes)
     integer                :: timeidx
+    integer                :: nbc, nbc_undef, nbc_range
+    real*8                 :: sum_off
 
     associate(s => GOESLST_struc(n,k))
 
@@ -1386,6 +1541,7 @@ contains
     !------------------------------------------------------------------
     call LSTop_reset_terms(n, k)
     obs_current = LIS_rc%udef
+    s%bc_off = LIS_rc%udef
     allocate(keys(s%maxterm), w(s%maxterm))
     allocate(comp_pending(s%ncell))
     comp_pending = -huge(1)
@@ -1404,6 +1560,9 @@ contains
                 obs_current(c,r) = s%obs_val(idx,sl)
                 keys(1) = s%newkey(idx); w(1) = 1.0
                 call LSTop_set_terms(n, k, gid, 1, keys(1:1), w(1:1))
+                if (s%nbr_anom) s%bc_off(idx) = nbr_offset(s, gid, &
+                     LSTop_local_day(s%obs_time(idx,sl), lon), &
+                     local_solar_hour(s%obs_time(idx,sl), lon))
              endif
              cycle
           endif
@@ -1464,6 +1623,7 @@ contains
                 if (ok) then
                    obs_current(c,r) = val
                    call LSTop_set_terms(n, k, gid, nt, k1(1:nt), w1(1:nt))
+                   if (s%nbr_anom) s%bc_off(idx) = nbr_offset(s, gid, dd, -1)
                 endif
 
              case (LSTOP_DLST, LSTOP_DLSTCOMP)
@@ -1488,6 +1648,7 @@ contains
                    if (ok) then
                       obs_current(c,r) = val
                       call LSTop_set_terms(n, k, gid, nt, kk(1:nt), ww(1:nt))
+                      if (s%nbr_anom) s%bc_off(idx) = nbr_offset(s, gid, dd, -1)
                    endif
                 else
                    if (ok) then
@@ -1505,6 +1666,7 @@ contains
                    if (ok) then
                       obs_current(c,r) = val
                       call LSTop_set_terms(n, k, gid, nt, keys(1:nt), w(1:nt))
+                      if (s%nbr_anom) s%bc_off(idx) = nbr_offset(s, gid, dd, -1)
                    endif
                 endif
              end select
@@ -1537,6 +1699,19 @@ contains
              if (nd.ge.max(1, s%comp_min_days)) then
                 obs_current(c,r) = val / real(nd)
                 call LSTop_set_composite_days(n, k, gid, nd, days(1:nd))
+                ! the shift is linear, so the composite of the shifted daily
+                ! values is the composite plus the mean daily shift
+                if (s%nbr_anom) then
+                   s%bc_off(idx) = 0.0
+                   do i = 1, nd
+                      v1 = nbr_offset(s, gid, days(i), -1)
+                      if (v1.eq.LIS_rc%udef) then
+                         s%bc_off(idx) = LIS_rc%udef
+                         exit
+                      endif
+                      s%bc_off(idx) = s%bc_off(idx) + v1 / real(nd)
+                   enddo
+                endif
              endif
           enddo
        enddo
@@ -1591,6 +1766,36 @@ contains
     elseif (LIS_rc%dascaloption(k).eq."Normal deviate scaling" .and. fnd.ne.0) then
        call LIS_rescale_with_normal_deviate_scaling(n, k, s%ntimes, &
             s%model_mu, s%model_sigma, s%obs_mu, s%obs_sigma, obs_current)
+    elseif (s%nbr_anom .and. fnd.ne.0) then
+       ! y* = y - nbr_clim + model_clim, shift set per cell in step 3
+       nbc = 0; nbc_undef = 0; nbc_range = 0
+       sum_off = 0.0d0
+       do r = 1, LIS_rc%obs_lnr(k)
+          do c = 1, LIS_rc%obs_lnc(k)
+             gid = LIS_obs_domain(n,k)%gindex(c,r)
+             if (gid.eq.-1) cycle
+             if (obs_current(c,r).eq.LIS_rc%udef) cycle
+             idx = c + (r-1)*LIS_rc%obs_lnc(k)
+             if (s%bc_off(idx).eq.LIS_rc%udef) then
+                obs_current(c,r) = LIS_rc%udef
+                nbc_undef = nbc_undef + 1
+                cycle
+             endif
+             val = obs_current(c,r) + s%bc_off(idx)
+             if (val.lt.s%valid_min .or. val.gt.s%valid_max) then
+                obs_current(c,r) = LIS_rc%udef
+                nbc_range = nbc_range + 1
+                cycle
+             endif
+             obs_current(c,r) = val
+             nbc = nbc + 1
+             sum_off = sum_off + dble(s%bc_off(idx))
+          enddo
+       enddo
+       if (nbc.gt.0) sum_off = sum_off / dble(nbc)
+       write(LIS_logunit,*) '[INFO] '//trim(s%prefix)//' Neighbor Anomaly Scaling: ', &
+            nbc, ' corrected (mean shift ', real(sum_off), '), ', nbc_undef, &
+            ' dropped (undefined climatology), ', nbc_range, ' dropped (out of range)'
     endif
 
     !------------------------------------------------------------------
@@ -1648,7 +1853,7 @@ contains
        endif
 
        if (LIS_rc%dascaloption(k).ne."none" .and. s%useSsdevScal.eq.1 .and. &
-            trim(LIS_rc%perturb_obs(k)).ne."none") then
+            trim(LIS_rc%perturb_obs(k)).ne."none" .and. allocated(s%obs_sigma)) then
           call ESMF_StateGet(OBS_Pert_State, "Observation01", pertfield, rc=status)
           call LIS_verify(status, 'Error: StateGet Observation01')
           if (s%ntimes.eq.12) then

@@ -1005,7 +1005,6 @@ contains
     TRACE_EXIT("DA_rescaleAno")
   end subroutine LIS_rescale_with_anomaly
 !------------------------------------------------------------------VH20251122
-!------------------------------------------------------------------VH20251122
 !BOP
 ! 
 ! !ROUTINE: LIS_rescale_with_irr_anomaly

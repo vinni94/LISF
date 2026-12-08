@@ -134,6 +134,7 @@ See the LIS Users' Guide for more informaion.
 #define DA_OBS_CGLS_LAI
 #define DA_OBS_CGLS_LAI_SM
 #define DA_OBS_CUSTOM_LAI
+#define DA_OBS_GOES_LST
 #define DA_OBS_CUSTOM_LAI_SM
 #define DA_OBS_CUSTOM_SSM
 #define DA_OBS_CUSTOM_VOD
